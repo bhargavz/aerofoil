@@ -47,6 +47,10 @@ _DOWNLOADS_CONTENT_INDEX_FILE = os.path.join(DATA_DIR, "downloads_content.index.
 _SNAKE_PASS_BASE_TITLE_ID = "0100B3A017864000"
 _SNAKE_PASS_BASE_MIN_VERSION = 1
 _PENDING_MISSING_GRACE_SECONDS = 30
+# A completed key whose version the library still lacks is stale once the
+# post-import scan has had time to run.
+_COMPLETED_STALE_GRACE_SECONDS = 30 * 60
+_completed_at = {}  # key -> time.time() of completion (in memory only)
 _FAILED_RELEASES_LIMIT = 500
 _DEFAULT_MAX_FAILED_ATTEMPTS = 3
 
@@ -997,6 +1001,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
     if not missing_updates:
         _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
         return
+    _prune_stale_completed(missing_updates)
 
     timeout_seconds = _get_prowlarr_timeout_seconds(prowlarr_cfg)
     search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
@@ -1022,7 +1027,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
                 max_failed_attempts,
             )
             continue
-        _search_and_queue(
+        queued, message = _search_and_queue(
             client=client,
             update=update,
             downloads=downloads,
@@ -1037,8 +1042,61 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
             allow_duplicates=False,
             allowed_protocols=allowed_protocols,
         )
+        if not queued and message != "Update is already queued.":
+            logger.info(
+                "Not queued %s v%s (%s): %s",
+                update["title_id"],
+                update["version"],
+                update.get("title_name") or update["title_id"],
+                message,
+            )
 
     _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
+
+
+def _mark_completed_locked(key):
+    _state["completed"].add(key)
+    _completed_at[key] = time.time()
+
+
+def _prune_stale_completed(missing_updates, now=None):
+    """Forget completed keys for versions the library still does not own.
+
+    A key is marked completed when its download finishes, even if the import
+    was refused as a duplicate (the release held an older version) or brought
+    in a lower version than requested.  Left in place, such a key blocks every
+    later automatic search for that version.  The library is the source of
+    truth: if the version is still missing after the post-import scan had time
+    to run, drop the key so the search runs again (failed releases stay
+    blacklisted, so a different release is picked).
+    """
+    now = time.time() if now is None else now
+    missing_keys = {
+        f"{update['title_id']}:{update['version']}" for update in missing_updates or []
+    }
+    if not missing_keys:
+        return []
+    _ensure_downloads_state_loaded()
+    pruned = []
+    with _state_lock:
+        for key in sorted(_state["completed"] & missing_keys):
+            if key in _state["pending"]:
+                continue
+            completed_at = _completed_at.get(key)
+            if completed_at and (now - completed_at) < _COMPLETED_STALE_GRACE_SECONDS:
+                continue
+            _state["completed"].discard(key)
+            _completed_at.pop(key, None)
+            pruned.append(key)
+        if pruned:
+            _persist_downloads_state_locked()
+    if pruned:
+        logger.info(
+            "Re-enabled search for %s update(s) marked completed but missing from the library: %s",
+            len(pruned),
+            ", ".join(pruned),
+        )
+    return pruned
 
 
 def manual_search_update(title_id, version):
@@ -2011,7 +2069,7 @@ def _process_tracked_completed_item_locked(key, info, bucket):
             # next search would otherwise pick (and download) the same old release again.
             _record_failed_release_locked(info, match, move_reason, stale=True)
             _state["pending"].pop(key, None)
-            _state["completed"].add(key)
+            _mark_completed_locked(key)
             identity = _get_pending_identity(match) or _get_pending_identity(info)
             if identity:
                 _get_completed_identities_locked().add(identity)
@@ -2064,7 +2122,7 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         return []
 
     _state["pending"].pop(key, None)
-    _state["completed"].add(key)
+    _mark_completed_locked(key)
     identity = _get_pending_identity(match) or _get_pending_identity(info)
     if identity:
         _get_completed_identities_locked().add(identity)

@@ -176,7 +176,7 @@ class MaxFailedAttemptsTests(unittest.TestCase):
         self.assertEqual(manager._get_max_failed_attempts({"max_failed_attempts": 5}), 5)
 
     @patch("app.downloads.manager._check_completed")
-    @patch("app.downloads.manager._search_and_queue")
+    @patch("app.downloads.manager._search_and_queue", return_value=(True, "Queued download."))
     @patch("app.downloads.manager._count_failed_attempts", side_effect=lambda key: 3 if key == "A:1" else 0)
     @patch("app.downloads.manager._get_missing_updates", return_value=[
         {"title_id": "A", "title_name": "Example A", "version": 1},
