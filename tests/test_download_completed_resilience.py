@@ -182,6 +182,25 @@ class StalePartialImportTests(unittest.TestCase):
         self.assertTrue(failed[0].get("stale"))
         self.assertNotIn(KEY, manager._state["pending"])
 
+    def test_import_without_requested_update_blacklists_release(self):
+        root = _make_tmp_dir()
+        self.addCleanup(shutil.rmtree, root, True)
+        library = os.path.join(root, "library")
+        os.makedirs(library)
+        release = os.path.join(root, "Example Release NSW-GRP")
+        _touch(os.path.join(release, "Example Base.nsp"))
+        self.match["path"] = release
+
+        with mock.patch.object(manager, "get_libraries_path", return_value=[library]):
+            with manager._state_lock:
+                info = manager._state["pending"][KEY]
+                moved = manager._process_tracked_completed_item_locked(KEY, info, self.bucket)
+
+        self.assertEqual(moved, [os.path.join(library, "Example Base.nsp")])
+        failed = manager._state["failed_releases"]
+        self.assertEqual([entry["reason"] for entry in failed], ["no update file found"])
+        self.assertNotIn("stale", failed[0])
+
     def test_clean_import_does_not_blacklist(self):
         self._run("X:\\fixture-root\\library\\Example Update.nsp", None)
         self.assertEqual(manager._state["failed_releases"], [])

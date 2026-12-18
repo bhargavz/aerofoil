@@ -2158,10 +2158,10 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         _set_pending_stuck(info, move_reason or "move failed", live_item=match)
         return []
 
-    if _is_duplicate_reason(move_reason):
-        # Other files were imported, but this release only held a stale update.
-        # Blacklist it so the next search for the missing update picks another release.
-        _record_failed_release_locked(info, match, move_reason, stale=True)
+    if move_reason:
+        # Other files were imported, but the requested update was stale or absent.
+        # Blacklist the release so the next search for that update picks another one.
+        _record_failed_release_locked(info, match, move_reason, stale=_is_duplicate_reason(move_reason))
     _state["pending"].pop(key, None)
     _mark_completed_locked(key)
     identity = _get_pending_identity(match) or _get_pending_identity(info)
@@ -2502,7 +2502,8 @@ def _move_completed_with_reason(item, update_info=None, copy_files=False):
                     title_id,
                     src_path,
                 )
-                return moved_result, None
+                # As with a stale update: files came in, but not the requested one.
+                return moved_result, "no update file found"
             logger.warning("No update file found for %s v%s in %s", title_id, requested_version, src_path)
             return None, "no update file found"
         highest_owned = _get_highest_owned_update_version(title_id)
