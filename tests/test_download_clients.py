@@ -2261,7 +2261,7 @@ class ManagedCompletionStateTests(unittest.TestCase):
             },
         )
 
-        self.assertIsNone(reason)
+        self.assertTrue(reason.startswith("duplicate update:"))
         self.assertEqual(_normalize_fixture_path(moved_path), "X:\\library\\sample-dlc.nsp")
         move_mock.assert_called_once_with(
             "C:\\tests\\completed\\sample-dlc.nsp.hdf",

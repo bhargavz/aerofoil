@@ -47,6 +47,10 @@ _DOWNLOADS_CONTENT_INDEX_FILE = os.path.join(DATA_DIR, "downloads_content.index.
 _SNAKE_PASS_BASE_TITLE_ID = "0100B3A017864000"
 _SNAKE_PASS_BASE_MIN_VERSION = 1
 _PENDING_MISSING_GRACE_SECONDS = 30
+# A completed key whose version the library still lacks is stale once the
+# post-import scan has had time to run.
+_COMPLETED_STALE_GRACE_SECONDS = 30 * 60
+_completed_at = {}  # key -> time.time() of completion (in memory only)
 _FAILED_RELEASES_LIMIT = 500
 _DEFAULT_MAX_FAILED_ATTEMPTS = 3
 
@@ -997,6 +1001,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
     if not missing_updates:
         _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
         return
+    _prune_stale_completed(missing_updates)
 
     timeout_seconds = _get_prowlarr_timeout_seconds(prowlarr_cfg)
     search_limit = _get_prowlarr_search_limit(prowlarr_cfg)
@@ -1022,7 +1027,7 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
                 max_failed_attempts,
             )
             continue
-        _search_and_queue(
+        queued, message = _search_and_queue(
             client=client,
             update=update,
             downloads=downloads,
@@ -1037,8 +1042,61 @@ def _process_downloads(downloads, scan_cb=None, post_cb=None):
             allow_duplicates=False,
             allowed_protocols=allowed_protocols,
         )
+        if not queued and message != "Update is already queued.":
+            logger.info(
+                "Not queued %s v%s (%s): %s",
+                update["title_id"],
+                update["version"],
+                update.get("title_name") or update["title_id"],
+                message,
+            )
 
     _check_completed(downloads, scan_cb=scan_cb, post_cb=post_cb)
+
+
+def _mark_completed_locked(key):
+    _state["completed"].add(key)
+    _completed_at[key] = time.time()
+
+
+def _prune_stale_completed(missing_updates, now=None):
+    """Forget completed keys for versions the library still does not own.
+
+    A key is marked completed when its download finishes, even if the import
+    was refused as a duplicate (the release held an older version) or brought
+    in a lower version than requested.  Left in place, such a key blocks every
+    later automatic search for that version.  The library is the source of
+    truth: if the version is still missing after the post-import scan had time
+    to run, drop the key so the search runs again (failed releases stay
+    blacklisted, so a different release is picked).
+    """
+    now = time.time() if now is None else now
+    missing_keys = {
+        f"{update['title_id']}:{update['version']}" for update in missing_updates or []
+    }
+    if not missing_keys:
+        return []
+    _ensure_downloads_state_loaded()
+    pruned = []
+    with _state_lock:
+        for key in sorted(_state["completed"] & missing_keys):
+            if key in _state["pending"]:
+                continue
+            completed_at = _completed_at.get(key)
+            if completed_at and (now - completed_at) < _COMPLETED_STALE_GRACE_SECONDS:
+                continue
+            _state["completed"].discard(key)
+            _completed_at.pop(key, None)
+            pruned.append(key)
+        if pruned:
+            _persist_downloads_state_locked()
+    if pruned:
+        logger.info(
+            "Re-enabled search for %s update(s) marked completed but missing from the library: %s",
+            len(pruned),
+            ", ".join(pruned),
+        )
+    return pruned
 
 
 def manual_search_update(title_id, version):
@@ -1957,6 +2015,33 @@ def _adopt_untracked_completed_item(item):
     return moved_path
 
 
+def _unwrap_hdf_download(item):
+    """Rename `*.nsp.hdf` (and other `*.<ext>.hdf`) payloads in a finished download to `*.<ext>`.
+
+    Many Switch releases wrap their payload this way; AeroFoil only identifies the
+    bare extension, so unwrap right after the download completes. Updates
+    item["path"] when the download is a single wrapped file.
+    """
+    src_path = str((item or {}).get("path") or "").strip()
+    if not src_path or not os.path.exists(src_path):
+        return 0
+    renamed = 0
+    for path in list(_iter_completed_files(src_path)):
+        if not _is_wrapped_import_path(path):
+            continue
+        target = _ensure_unique_path(path[:-4])
+        try:
+            os.replace(path, target)
+        except OSError as exc:
+            logger.warning("Failed to unwrap downloaded file %s: %s", path, exc)
+            continue
+        renamed += 1
+        logger.info("Renamed downloaded file %s -> %s", path, os.path.basename(target))
+        if os.path.normcase(os.path.normpath(path)) == os.path.normcase(os.path.normpath(src_path)):
+            item["path"] = target
+    return renamed
+
+
 def _coerce_moved_paths(moved_result):
     if not moved_result:
         return []
@@ -1975,11 +2060,21 @@ def _looks_like_update_download(item):
 
 
 def _load_completed_download_buckets(poll_targets):
+    """Poll each configured client for completed items.
+
+    One unreachable client (e.g. qBittorrent stopped) must not block imports from
+    the others, so a failing protocol is logged and left out of the result.
+    """
     completed_by_protocol = {}
     for protocol, client_cfg in poll_targets:
+        try:
+            items = list_completed_downloads(protocol, client_cfg)
+        except Exception as exc:
+            logger.warning("Failed to load completed %s downloads; skipping that client this check: %s", protocol, exc)
+            continue
         completed_by_protocol[protocol] = {
             "client_cfg": client_cfg,
-            "items": list_completed_downloads(protocol, client_cfg),
+            "items": items,
             "matched_ids": set(),
         }
     return completed_by_protocol
@@ -2011,7 +2106,7 @@ def _process_tracked_completed_item_locked(key, info, bucket):
             # next search would otherwise pick (and download) the same old release again.
             _record_failed_release_locked(info, match, move_reason, stale=True)
             _state["pending"].pop(key, None)
-            _state["completed"].add(key)
+            _mark_completed_locked(key)
             identity = _get_pending_identity(match) or _get_pending_identity(info)
             if identity:
                 _get_completed_identities_locked().add(identity)
@@ -2063,8 +2158,12 @@ def _process_tracked_completed_item_locked(key, info, bucket):
         _set_pending_stuck(info, move_reason or "move failed", live_item=match)
         return []
 
+    if move_reason:
+        # Other files were imported, but the requested update was stale or absent.
+        # Blacklist the release so the next search for that update picks another one.
+        _record_failed_release_locked(info, match, move_reason, stale=_is_duplicate_reason(move_reason))
     _state["pending"].pop(key, None)
-    _state["completed"].add(key)
+    _mark_completed_locked(key)
     identity = _get_pending_identity(match) or _get_pending_identity(info)
     if identity:
         _get_completed_identities_locked().add(identity)
@@ -2112,6 +2211,12 @@ def _check_completed(downloads, scan_cb=None, post_cb=None):
         return
 
     completed_by_protocol = _load_completed_download_buckets(poll_targets)
+    for protocol, bucket in completed_by_protocol.items():
+        # A torrent kept for seeding must keep its original file names.
+        if protocol == "torrent" and not _should_remove_completed_torrent(bucket.get("client_cfg")):
+            continue
+        for item in bucket["items"]:
+            _unwrap_hdf_download(item)
     if not any(bucket["items"] for bucket in completed_by_protocol.values()):
         logger.info("No completed downloads detected for configured clients.")
         return
@@ -2397,12 +2502,14 @@ def _move_completed_with_reason(item, update_info=None, copy_files=False):
                     title_id,
                     src_path,
                 )
-                return moved_result, None
+                # As with a stale update: files came in, but not the requested one.
+                return moved_result, "no update file found"
             logger.warning("No update file found for %s v%s in %s", title_id, requested_version, src_path)
             return None, "no update file found"
         highest_owned = _get_highest_owned_update_version(title_id)
         effective_highest_owned = max(highest_owned, _get_local_known_update_version(title_id))
         if actual_version <= effective_highest_owned:
+            stale_reason = f"duplicate update: downloaded v{actual_version} is not newer than known v{effective_highest_owned}"
             if copy_files:
                 moved_result, move_reason = _move_generic_importable_files(
                     src_path, dest_root, excluded_paths=[update_path], copy_files=True,
@@ -2418,8 +2525,10 @@ def _move_completed_with_reason(item, update_info=None, copy_files=False):
                     actual_version,
                     src_path,
                 )
-                return moved_result, None
-            return None, f"duplicate update: downloaded v{actual_version} is not newer than known v{effective_highest_owned}"
+                # Imported, but the requested update is still missing: report why so the
+                # caller can blacklist this release instead of grabbing it again.
+                return moved_result, stale_reason
+            return None, stale_reason
         if requested_version and int(actual_version) != int(requested_version):
             logger.info(
                 "Importing completed update %s v%s although AeroFoil requested v%s because it upgrades owned v%s.",
